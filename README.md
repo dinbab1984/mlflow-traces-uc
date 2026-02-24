@@ -7,6 +7,54 @@ This project contains two standalone demo scripts for MLflow tracing with Databr
 
 Both demos use shared setup in `uc_tracing_common.py`.
 
+## Architecture / Flow
+
+### Runtime architecture (what runs where)
+
+```mermaid
+flowchart TD
+    subgraph LOCAL[Your local machine]
+        A[text_trace_demo.py / image_trace_demo.py]
+        B[uc_tracing_common.py]
+        C[MLflow Python client + @mlflow.trace]
+        D[Optional PIL image generation]
+    end
+
+    subgraph DBX[Databricks workspace control plane]
+        E[MLflow experiment metadata]
+        F[Trace ingestion API]
+        G[Model serving endpoint\nused by text demo]
+    end
+
+    subgraph UC[Unity Catalog + SQL warehouse]
+        H[UC schema for traces\nUC_SCHEMA_TEXT / UC_SCHEMA_IMAGE]
+        I[OTEL tables\nspans / logs / metrics]
+    end
+
+    A -->|1. start demo entrypoint| B
+    B -->|2. configure tracking + destination\nmlflow.tracing.set_destination| C
+    B -->|3. create/get + link experiment\nset_experiment_trace_location| E
+    B -->|4. set target UC catalog/schema\nUCSchemaLocation| H
+    C -->|5T/6I. send spans and trace payloads\n@mlflow.trace| F
+    H -->|6T/7I. persist trace telemetry\nmlflow_experiment_trace_otel_* tables| I
+    C -->|5T. predict via serving endpoint\nmlflow.deployments.get_deploy_client| G
+    D -->|5I. log generated image artifact\nmlflow.log_image| C
+```
+
+Arrow labels explain the action on each connection (for example, "send spans and trace payloads" means local MLflow client calls Databricks trace ingestion APIs).
+Ordering note: `T` = text demo branch, `I` = image demo branch.
+
+Coverage in this architecture:
+
+- **Text demo (`text_trace_demo.py`)**
+  - Runs locally, emits nested spans via MLflow tracing, and optionally calls a Databricks model endpoint.
+  - Writes traces to UC tables in `UC_SCHEMA_TEXT`.
+- **Image demo (`image_trace_demo.py`)**
+  - Runs locally, generates/logs an image artifact, and emits traced image-processing spans.
+  - Writes traces to UC tables in `UC_SCHEMA_IMAGE`.
+- **Shared setup (`uc_tracing_common.py`)**
+  - Handles env loading, experiment creation/linking, and UC trace destination configuration for both demos.
+
 ## Prerequisites
 
 - Python 3.12+
@@ -20,6 +68,9 @@ Both demos use shared setup in `uc_tracing_common.py`.
 Reference:
 
 - Microsoft Learn: [Store MLflow traces in Unity Catalog](https://learn.microsoft.com/en-in/azure/databricks/mlflow3/genai/tracing/trace-unity-catalog)
+- MLflow Python API: [`@mlflow.trace`](https://mlflow.org/docs/latest/api_reference/python_api/mlflow.tracing.html#mlflow.trace)
+- MLflow Python API: [`mlflow.tracing.set_destination`](https://mlflow.org/docs/latest/api_reference/python_api/mlflow.tracing.html#mlflow.tracing.set_destination)
+- MLflow Python API: [`set_experiment_trace_location`](https://mlflow.org/docs/latest/api_reference/python_api/mlflow.tracing.html#mlflow.tracing.enablement.set_experiment_trace_location)
 
 ## Setup
 
@@ -49,6 +100,7 @@ Optional variables:
 - `UC_SCHEMA` - fallback schema if demo-specific schema is not set
 - `MLFLOW_EXPERIMENT_NAME` - explicit experiment path (for both demos)
 - `MLFLOW_HTTP_DEBUG` - `true/false` for low-level HTTP debug logs
+- `DATABRICKS_MODEL_ENDPOINT` - model serving endpoint name for real calls in `text_trace_demo.py`
 
 ## Run Demos
 

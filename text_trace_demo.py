@@ -1,9 +1,11 @@
 """Standalone text-tracing demo with success and expected-error paths."""
 
+import os
 import time
 from typing import Any
 
 import mlflow
+from mlflow.deployments import get_deploy_client
 
 from uc_tracing_common import configure_tracing_destination
 
@@ -41,18 +43,64 @@ def build_prompt(
 
 
 @mlflow.trace
-def call_llm_stub(prompt: str, temperature: float = 0.2) -> dict[str, Any]:
-    """Return a deterministic mock LLM response payload."""
-    time.sleep(0.25)
-    return {
-        "model": "stub-gpt",
-        "temperature": temperature,
-        "token_usage": {"prompt_tokens": len(prompt.split()), "completion_tokens": 19},
-        "text": (
-            "Use nested traced functions to capture each stage and include structured "
-            "inputs/outputs to improve trace observability."
-        ),
-    }
+def call_llm(prompt: str, temperature: float = 0.2) -> dict[str, Any]:
+    """Call a Databricks model endpoint, with stub fallback for demo reliability."""
+    endpoint = os.getenv(
+        "DATABRICKS_MODEL_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct"
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a concise assistant focused on practical ML observability guidance.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+
+    try:
+        client = get_deploy_client("databricks")
+        response = client.predict(
+            endpoint=endpoint,
+            inputs={
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": 256,
+            },
+        )
+        choices = response.get("choices") or []
+        text = ""
+        if choices:
+            text = (
+                choices[0].get("message", {}).get("content")
+                or choices[0].get("text")
+                or ""
+            )
+
+        usage = response.get("usage") or {}
+        return {
+            "model": endpoint,
+            "temperature": temperature,
+            "token_usage": {
+                "prompt_tokens": usage.get("prompt_tokens"),
+                "completion_tokens": usage.get("completion_tokens"),
+                "total_tokens": usage.get("total_tokens"),
+            },
+            "text": text.strip() or "No content returned by model endpoint.",
+            "source": "databricks_model_serving",
+        }
+    except Exception as exc:
+        # Keep the demo runnable even if endpoint access is not configured.
+        time.sleep(0.25)
+        return {
+            "model": "stub-gpt",
+            "temperature": temperature,
+            "token_usage": {"prompt_tokens": len(prompt.split()), "completion_tokens": 19},
+            "text": (
+                "Use nested traced functions to capture each stage and include structured "
+                "inputs/outputs to improve trace observability."
+            ),
+            "source": "stub_fallback",
+            "warning": f"Model endpoint call failed: {exc}",
+        }
 
 
 @mlflow.trace
@@ -71,13 +119,16 @@ def run_text_trace_demo(user_question: str, user_id: str) -> dict[str, Any]:
     context = fetch_user_context(user_id)
     docs = retrieve_knowledge(user_question)
     prompt = build_prompt(user_question, context, docs)
-    llm_response = call_llm_stub(prompt, temperature=0.1)
+    llm_response = call_llm(prompt, temperature=0.1)
     return {
         "question": user_question,
         "answer": llm_response["text"],
         "supporting_doc_ids": [d["doc_id"] for d in docs],
         "token_usage": llm_response["token_usage"],
         "user_id": user_id,
+        "model_source": llm_response.get("source"),
+        "model_name": llm_response.get("model"),
+        "warning": llm_response.get("warning"),
     }
 
 
